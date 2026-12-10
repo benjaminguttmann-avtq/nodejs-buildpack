@@ -1,0 +1,23 @@
+stacks:
+- cflinuxfs4
+- cflinuxfs5
+
+# Compiler per stack, mirroring binary-builder/stacks/*.yaml (compilers.gcc).
+compilers:
+  cflinuxfs4:
+    gcc_version: 12
+    ppa: ppa:ubuntu-toolchain-r/test
+  cflinuxfs5:
+    gcc_version: 14
+    ppa: ""
+
+# A line is one major version; "node-lts" resolves to the newest LTS major.
+removal_strategy: keep_latest_released
+
+lines:
+- line: 22.X.X
+  deprecation_date: 2027-04-30
+  link: https://github.com/nodejs/Release
+- line: node-lts
+  deprecation_date: ""
+  link: https://github.com/nodejs/Release

@@ -1,0 +1,149 @@
+name: Dependency node
+
+# Replaces the "node" dependency of buildpacks-ci/pipelines/dependency-builds:
+# retrieve new versions -> compile per stack -> upload to S3 -> PR against manifest.yml.
+# Needs: secrets AWS_S3_DEPENDENCIES_ACCESS_KEY_ID / AWS_S3_DEPENDENCIES_SECRET_ACCESS_KEY,
+# vars DEPENDENCIES_S3_BUCKET / DEPENDENCIES_S3_REGION (optional DEPENDENCIES_BASE_URL),
+# optional secret BOT_GITHUB_TOKEN so the PR triggers CI (github.token PRs do not).
+
+on:
+  schedule:
+    - cron: "37 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Rebuild even if the version is already in manifest.yml
+        type: boolean
+        default: false
+
+concurrency:
+  group: dependency-node
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  retrieve:
+    runs-on: ubuntu-latest
+    outputs:
+      entries: ${{ steps.retrieve.outputs.entries }}
+      has_work: ${{ steps.retrieve.outputs.has_work }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: retrieve
+        env:
+          FORCE: ${{ inputs.force }}
+        run: |
+          entries="$(dependency/retrieve.sh)"
+          jq . <<<"${entries}"
+          {
+            echo "entries=${entries}"
+            echo "has_work=$([[ "${entries}" != '[]' ]] && echo true || echo false)"
+          } >> "${GITHUB_OUTPUT}"
+
+  compile:
+    needs: retrieve
+    if: needs.retrieve.outputs.has_work == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.retrieve.outputs.entries) }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile in the stack image
+        env:
+          VERSION: ${{ matrix.version }}
+          STACK: ${{ matrix.stack }}
+          SOURCE_URL: ${{ matrix.source_url }}
+          SOURCE_SHA256: ${{ matrix.source_sha256 }}
+        run: |
+          docker run --rm -v "${PWD}:/work" -w /work "cloudfoundry/${STACK}:latest" \
+            bash dependency/compile.sh \
+              --version "${VERSION}" --stack "${STACK}" \
+              --source-url "${SOURCE_URL}" --source-sha256 "${SOURCE_SHA256}" \
+              --gcc-version "$(S="${STACK}" yq '.compilers[strenv(S)].gcc_version' dependency/config.yml)" \
+              --ppa "$(S="${STACK}" yq '.compilers[strenv(S)].ppa' dependency/config.yml)" \
+              --output-dir /work/out
+          sudo chown -R "$(id -u):$(id -g)" out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: node-${{ matrix.version }}-${{ matrix.stack }}
+          path: out/*.tgz
+          if-no-files-found: error
+
+  publish:
+    needs: [retrieve, compile]
+    # Stacks that fail to compile must not block the others (e.g. a new major on an older stack).
+    if: ${{ !cancelled() && needs.retrieve.outputs.has_work == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      BRANCH: automation/dependencies/update-node
+      GH_TOKEN: ${{ secrets.BOT_GITHUB_TOKEN || github.token }}
+      BUCKET: ${{ vars.DEPENDENCIES_S3_BUCKET }}
+      REGION: ${{ vars.DEPENDENCIES_S3_REGION }}
+      BASE_URL: ${{ vars.DEPENDENCIES_BASE_URL }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.BOT_GITHUB_TOKEN || github.token }}
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: node-*
+          merge-multiple: true
+          path: dl
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_S3_DEPENDENCIES_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_S3_DEPENDENCIES_SECRET_ACCESS_KEY }}
+          aws-region: ${{ vars.DEPENDENCIES_S3_REGION }}
+      - name: Upload to S3 and update manifest.yml
+        env:
+          ENTRIES: ${{ needs.retrieve.outputs.entries }}
+        run: |
+          [[ -n "${BUCKET}" && -n "${REGION}" ]] || { echo "::error::set vars DEPENDENCIES_S3_BUCKET and DEPENDENCIES_S3_REGION"; exit 1; }
+          base="${BASE_URL:-https://${BUCKET}.s3.${REGION}.amazonaws.com}"
+          strategy="$(yq .removal_strategy dependency/config.yml)"
+          while read -r e; do
+            version="$(jq -r .version <<<"$e")"
+            stack="$(jq -r .stack <<<"$e")"
+            artifact="$(ls dl/node_"${version}"_linux_x64_"${stack}"_*.tgz 2>/dev/null || true)"
+            if [[ -z "${artifact}" ]]; then
+              echo "::warning::no artifact for node ${version} on ${stack}, skipping"
+              continue
+            fi
+            file="$(basename "${artifact}")"
+            aws s3 cp --only-show-errors "${artifact}" "s3://${BUCKET}/dependencies/node/${file}"
+            dependency/update-manifest.rb \
+              --version "${version}" --stack "${stack}" \
+              --uri "${base}/dependencies/node/${file}" \
+              --sha256 "$(sha256sum "${artifact}" | cut -d' ' -f1)" \
+              --source-url "$(jq -r .source_url <<<"$e")" \
+              --source-sha256 "$(jq -r .source_sha256 <<<"$e")" \
+              --line "$(jq -r .line <<<"$e")" \
+              --removal-strategy "${strategy}" \
+              --deprecation-date "$(jq -r .deprecation_date <<<"$e")" \
+              --deprecation-link "$(jq -r .link <<<"$e")"
+          done < <(jq -c '.[]' <<<"${ENTRIES}")
+      - name: Open pull request
+        env:
+          ENTRIES: ${{ needs.retrieve.outputs.entries }}
+        run: |
+          if git diff --quiet manifest.yml; then echo "manifest.yml unchanged"; exit 0; fi
+          versions="$(jq -r '[.[].version] | unique | join(", ")' <<<"${ENTRIES}")"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "${BRANCH}"
+          git commit -am "Updating manifest.yml with node ${versions}"
+          git fetch origin "${BRANCH}" 2>/dev/null || true
+          git push --force-with-lease origin "${BRANCH}"
+          if [[ -z "$(gh pr list --head "${BRANCH}" --state open --json number --jq '.[].number')" ]]; then
+            gh pr create --base "${GITHUB_REF_NAME}" --head "${BRANCH}" \
+              --title "Updates manifest.yml with node ${versions}" \
+              --body "Automated update of the node dependency."
+          fi
